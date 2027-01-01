@@ -24,10 +24,12 @@ A fork of [casper-hansen/Big-MoE-Small-Box](https://github.com/casper-hansen/Big
 - DeepSeek's RAM expert tier shrinks with `--memory-gb`.
 - In mode `nvme`, chunks of a long DeepSeek prompt that cannot reach the answer through the upper layers run 20 MoE
   layers instead of 39 ([docs/architecture.md](docs/architecture.md#prefill)).
+- With several sequences at once (`-ambs` above 1, GLM's default), a queued request that had reserved cache pages could
+  block the queue for good; its pages now go back.
 
 The AVX2 kernels are checked bit for bit against a scalar reference, and the engine on a tiny random model of the same
-architecture (`tests/gpu_tiny_engine.py`), but nothing here is measured with the real model yet. The
-results below are upstream's, on a CPU with AVX-512.
+architecture (`tests/gpu_tiny_engine.py`; through the HTTP server, `tests/gpu_server_stress.py`), but nothing here is
+measured with the real model yet. The results below are upstream's, on a CPU with AVX-512.
 
 ## Quick start
 
