@@ -33,6 +33,7 @@ A fork of [casper-hansen/Big-MoE-Small-Box](https://github.com/casper-hansen/Big
 The AVX2 kernels are checked bit for bit against a scalar reference, and the engine on a tiny random model of the same
 architecture (`tests/gpu_tiny_engine.py`; through the HTTP server, `tests/gpu_server_stress.py`), but nothing here is
 measured with the real model yet. The results below are upstream's, on a CPU with AVX-512.
+`python -m bigmoe.models.dsv41.tools.ab --out DIR` measures what each change is worth on a box.
 
 ## Quick start
 
