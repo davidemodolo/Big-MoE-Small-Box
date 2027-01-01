@@ -23,6 +23,8 @@ A fork of [casper-hansen/Big-MoE-Small-Box](https://github.com/casper-hansen/Big
 - On Intel hybrid CPUs the CPU lane uses the P-cores and the E-cores. With that, its AVX2 K 2 kernel and the order of its
   work units, an i5-12600K computes an expert in 0.43 ms instead of 0.55.
 - DeepSeek's RAM expert tier shrinks with `--memory-gb`.
+- Past 16,384 tokens of context, a DeepSeek decode step no longer waits for the GPU twice in each of 4 attention layers
+  (`src/bigmoe/engine/index_select.py`).
 - In mode `nvme`, chunks of a long DeepSeek prompt that cannot reach the answer through the upper layers run 20 MoE
   layers instead of 39 ([docs/architecture.md](docs/architecture.md#prefill)).
 - With several sequences at once (`-ambs` above 1, GLM's default), a queued request that had reserved cache pages could

@@ -13,7 +13,7 @@
 Variables (<prefix>NAME, env.py): NV_STORE (the store's .bin), EC_RESERVE_GB (VRAM left to torch, 2.5),
 EC_STAGE_SLOTS or EC_STAGE_GB (staging buffer size; 0: no staged prefill), EC_STAGE_MIN (picks per layer call that
 stage, 8192), EC_ELASTIC_GB (VRAM lent to a prefill, 0), EC_WARM (JSON {layer key: [score per expert]}),
-EC_WARM_PREFILL (0), EC_PREFILL_SKIP (prefill_skip.py, 0).
+EC_WARM_PREFILL (0), EC_PREFILL_SKIP (prefill_skip.py, 0), EC_INDEX_SELECT (index_select.py, 1).
 """
 import ctypes
 import gc
@@ -746,6 +746,9 @@ def attach(model):
         m.cpu_split_combine = comb
     if p.elastic and p.stage_n:
         _hook_prefill(type(model))
+    if env("EC_INDEX_SELECT", "1") == "1" and any(getattr(m, "candidate_mode", None) == "use" for m in model):
+        from . import index_select
+        log(index_select.install())
     if approx_prefill:
         from . import last_page
         rewinds = last_page.rewindable(model)[0]
