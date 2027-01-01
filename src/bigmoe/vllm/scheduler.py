@@ -113,7 +113,22 @@ class BoxScheduler(Scheduler):
             req = self.requests[rid]
             plan[rid] = (req.num_computed_tokens - n, n, req.num_tokens)   # computed already advanced by n
         state.put_plan(plan)
+        if not plan and self.waiting:
+            self._return_reservations()
         return out
+
+    def _return_reservations(self):
+        """Looking a waiting request up reserves its pages (get_computed_blocks), and vLLM may still not admit it: the
+        step's budget was spent. If nothing runs while such a request holds pages that one ahead of it in the queue
+        needs, no request can ever start, so the pages go back; the request is looked up again when its turn comes."""
+        e = state.engine()
+        if e is None:
+            return
+        running = {r.request_id for r in self.running}
+        for rid in e.active_ids():
+            if rid not in running:
+                e.release(rid)
+                state.CORRECTIONS["reservations_returned"] += 1
 
     def update_from_output(self, scheduler_output, model_runner_output):
         progress = state.take_progress()

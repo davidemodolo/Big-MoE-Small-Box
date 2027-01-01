@@ -531,6 +531,29 @@ def test_admission_waits_for_pages(monkeypatch):
     assert dict(state.CORRECTIONS) == {}
 
 
+def test_a_reservation_does_not_block_the_queue(monkeypatch):
+    """B reserves its pages while C's prefill takes the step's budget, so B is not admitted; then A, ahead of B in the
+    queue, needs more pages than B leaves. Nothing runs: B's pages must go back, or both wait forever."""
+    from vllm import SamplingParams
+    llm, eng, state = fake_llm(monkeypatch, chunk=64, batch=2, answer=4, page=16, pages=40, policy="priority")
+    add = lambda rid, a, b, prio: llm.llm_engine.add_request(rid, {"prompt_token_ids": list(range(a, b))},
+                                                             SamplingParams(temperature=0, max_tokens=4), priority=prio)
+    done = {}
+
+    def step(n):
+        for _ in range(n):
+            for o in llm.llm_engine.step():
+                if o.finished:
+                    done[o.request_id.split("-")[0]] = list(o.outputs[0].token_ids)
+    add("c", 10, 300, 0)
+    add("b", 400, 500, 0)
+    step(2)
+    assert sum(r["active"] for r in eng.reqs.values()) == 2 and not done       # b holds pages without running
+    add("a", 100, 660, -1)
+    step(60)
+    assert done == {"c": [300, 301, 302, 303], "a": [660, 661, 662, 663], "b": [500, 501, 502, 503]}
+
+
 def test_prefix_hits_are_vllms_cached_tokens(monkeypatch):
     from vllm import SamplingParams
     llm, eng, state = fake_llm(monkeypatch, chunk=64, answer=4, page=16, cached=32)
