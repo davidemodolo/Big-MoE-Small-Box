@@ -456,7 +456,107 @@ TARGET void NAME(const uint8_t* base, size_t row_stride, int r0, int R, int C, i
 #define N135_DOT_AVX2(v, s, x) _mm256_add_epi32(v, _mm256_madd_epi16(s, x))
 N135_A2_ROWS(rect_rows_avx2, , N135_DOT_AVX2)
 N135_A2_ROWS(rect_rows_avxvnni, __attribute__((target("avx2,fma,f16c,avxvnni"))), _mm256_dpwssd_avx_epi32)
+// K 2 without AVX-512. Weight (g, j) of a tile has its 16-bit state at ring bit 16 g + 2 j - 14, so for one j the states of
+// the 32 groups are 32 adjacent 16-bit fields: the tile's 16 words, funnel-shifted by the same count, ARE the states, two
+// per 32-bit lane (groups 2n in the high and 2n + 1 in the low half of lane n). No byte shuffles, 2 shifts + 1 or for 16
+// states (nothing at j = 7). Lane n belongs to C step n / 2, so each accumulator holds 2 lanes per (C step, j), folded at the
+// 8-row flush: the same exact int32 sums as the loops above, hence the same bits. One (j, half tile) runs over the block's 8
+// rows with its accumulators in registers.
+#define N135_K2_ROWS(NAME, TARGET, DOT)                                                                                  \
+template <int M, int J, int H>                                                                                           \
+TARGET __attribute__((always_inline)) inline void NAME##_lane(const uint8_t* p, size_t row_stride, const __m256i* prev,   \
+                                                              const int64_t* const* xq, __m256i* a, const KP& K)          \
+{                                                                                                                        \
+    __m256i v[M];                                                                                                        \
+    _Pragma("GCC unroll 8")                                                                                              \
+    for (int i = 0; i < M; ++i) v[i] = _mm256_setzero_si256();                                                           \
+    _Pragma("GCC unroll 8")                                                                                              \
+    for (int rr = 0; rr < 8; ++rr)                                                                                       \
+    {                                                                                                                    \
+        const uint8_t* tile = p + size_t(rr) * row_stride;                                                               \
+        __m256i st = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile + 32 * H));                                \
+        if constexpr (J < 7)                                                                                             \
+        {                                                                                                                \
+            const __m256i before = H ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile + 28)) : _mm256_load_si256(prev + rr); \
+            st = _mm256_or_si256(_mm256_slli_epi32(before, 18 + 2 * J), _mm256_srli_epi32(st, 14 - 2 * J));              \
+        }                                                                                                                \
+        const __m256i lo = _mm256_mullo_epi16(st, K.c1);                                                                 \
+        const __m256i hi = _mm256_add_epi16(_mm256_mulhi_epu16(st, K.c1), _mm256_mullo_epi16(st, K.c2));                 \
+        const __m256i sm = _mm256_add_epi16(_mm256_maddubs_epi16(lo, K.one8), _mm256_maddubs_epi16(hi, K.one8));         \
+        _Pragma("GCC unroll 8")                                                                                          \
+        for (int i = 0; i < M; ++i) v[i] = DOT(v[i], sm, _mm256_set1_epi64x(xq[i][rr * 8 + J]));                         \
+    }                                                                                                                    \
+    _Pragma("GCC unroll 8")                                                                                              \
+    for (int i = 0; i < M; ++i) _mm256_store_si256(a + (i * 2 + H) * 8 + J, v[i]);                                       \
+    if constexpr (J < 7) NAME##_lane<M, J + 1, H>(p, row_stride, prev, xq, a, K);                                        \
+}                                                                                                                        \
+template <int M>                                                                                                         \
+TARGET void NAME(const uint8_t* base, size_t row_stride, int r0, int R, int C, int kt, const void* const* xin,           \
+                 const float* const* qs, float* accf)                                                                    \
+{                                                                                                                        \
+    constexpr int tb = 64;                                                                                               \
+    const KP K = kp();                                                                                                   \
+    const __m256i rot = _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6);                                                       \
+    if (K_.pfpro)                                                                                                        \
+        for (int r = r0; r < std::min(r0 + 8, r0 + R); ++r)                                                              \
+            for (int l = 0; l < C * tb; l += 64) _mm_prefetch(reinterpret_cast<const char*>(base + size_t(r) * row_stride) + l, _MM_HINT_T0); \
+    for (int g8 = r0; g8 < r0 + R; g8 += 8)                                                                              \
+    {                                                                                                                    \
+        const bool pfn = K_.pfr > 0 && g8 + 8 < kt;                                                                      \
+        /* the block's activations as [row][j] quads in lane order: groups 1, 0, 3, 2 of the C step */                   \
+        alignas(32) int16_t q[M][8 * 8 * 4];                                                                             \
+        const int64_t* xq[M];                                                                                            \
+        for (int i = 0; i < M; ++i)                                                                                      \
+        {                                                                                                                \
+            const int16_t* X = static_cast<const int16_t*>(xin[i]) + size_t(g8) * 32;                                    \
+            for (int rr = 0; rr < 8; ++rr, X += 32)                                                                      \
+                for (int j = 0; j < 8; ++j)                                                                              \
+                {                                                                                                        \
+                    int16_t* d = q[i] + (rr * 8 + j) * 4;                                                                \
+                    d[0] = X[2 * j + 1]; d[1] = X[2 * j]; d[2] = X[16 + 2 * j + 1]; d[3] = X[16 + 2 * j];                \
+                }                                                                                                        \
+            xq[i] = reinterpret_cast<const int64_t*>(q[i]);                                                              \
+        }                                                                                                                \
+        for (int t = 0; t < C; ++t)                                                                                      \
+        {                                                                                                                \
+            const uint8_t* p = base + size_t(g8) * row_stride + size_t(t) * tb;                                          \
+            __m256i prev[8], a[M * 16];                      /* prev: words -1 (the ring's last) .. 6 of each row's tile */ \
+            for (int rr = 0; rr < 8; ++rr)                                                                               \
+            {                                                                                                            \
+                const uint8_t* tile = p + size_t(rr) * row_stride;                                                       \
+                prev[rr] = _mm256_blend_epi32(_mm256_permutevar8x32_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile)), rot), \
+                                              _mm256_set1_epi32(*reinterpret_cast<const int32_t*>(tile + 60)), 1);       \
+                if (pfn) _mm_prefetch(reinterpret_cast<const char*>(tile + 8 * row_stride), _MM_HINT_T1);                \
+            }                                                                                                            \
+            NAME##_lane<M, 0, 0>(p, row_stride, prev, xq, a, K);                                                         \
+            NAME##_lane<M, 0, 1>(p, row_stride, prev, xq, a, K);                                                         \
+            float* af = accf + size_t(t) * 64 * M;                                                                       \
+            for (int i = 0; i < M; ++i)                                                                                  \
+            {                                                                                                            \
+                const __m256 sc = _mm256_set1_ps(qs[i][g8 >> 3]);                                                        \
+                for (int h = 0; h < 2; ++h)                                                                              \
+                {                                                                                                        \
+                    const __m256i* A = a + (i * 2 + h) * 8;                                                              \
+                    const __m256 s01 = _mm256_castsi256_ps(_mm256_hadd_epi32(A[0], A[1])), s23 = _mm256_castsi256_ps(_mm256_hadd_epi32(A[2], A[3])); \
+                    const __m256 s45 = _mm256_castsi256_ps(_mm256_hadd_epi32(A[4], A[5])), s67 = _mm256_castsi256_ps(_mm256_hadd_epi32(A[6], A[7])); \
+                    const __m256i e0 = _mm256_castps_si256(_mm256_shuffle_ps(s01, s23, 0x88)), e1 = _mm256_castps_si256(_mm256_shuffle_ps(s45, s67, 0x88)); \
+                    const __m256i o0 = _mm256_castps_si256(_mm256_shuffle_ps(s01, s23, 0xDD)), o1 = _mm256_castps_si256(_mm256_shuffle_ps(s45, s67, 0xDD)); \
+                    const __m256i f[4] = { _mm256_permute2x128_si256(e0, e1, 0x20), _mm256_permute2x128_si256(o0, o1, 0x20), \
+                                           _mm256_permute2x128_si256(e0, e1, 0x31), _mm256_permute2x128_si256(o0, o1, 0x31) }; \
+                    for (int c = 0; c < 4; ++c)                                                                          \
+                    {                                                                                                    \
+                        float* d = af + ((h * 4 + c) * M + i) * 8;                                                       \
+                        _mm256_store_ps(d, _mm256_fmadd_ps(_mm256_cvtepi32_ps(f[c]), sc, _mm256_load_ps(d)));            \
+                    }                                                                                                    \
+                }                                                                                                        \
+            }                                                                                                            \
+        }                                                                                                                \
+    }                                                                                                                    \
+}
+N135_K2_ROWS(rect_rows_k2_avx2, , N135_DOT_AVX2)
+N135_K2_ROWS(rect_rows_k2_avxvnni, __attribute__((target("avx2,fma,f16c,avxvnni"))), _mm256_dpwssd_avx_epi32)
 #undef N135_DOT_AVX2
+#undef N135_K2_ROWS
 #undef N135_A2_ROWS
 
 // ------------------------------------------------------------------------------------------
@@ -523,7 +623,9 @@ void rect(const Mat& mat, int r0, int R, int t0, int C, const void* const* xin, 
         if (mat.tf != TF_K3)
         {
             const int kt = mat.k / 16;
-            if (mat.tf == TF_K2) (avxvnni_ok ? rect_rows_avxvnni<M, TF_K2> : rect_rows_avx2<M, TF_K2>)(base, row_stride, r0, R, C, kt, xin, qs, accf);
+            // from 3 tokens per expert on the products outweigh the decode, and the other loop keeps one accumulator each
+            if (mat.tf == TF_K2 && M <= 2) (avxvnni_ok ? rect_rows_k2_avxvnni<M> : rect_rows_k2_avx2<M>)(base, row_stride, r0, R, C, kt, xin, qs, accf);
+            else if (mat.tf == TF_K2) (avxvnni_ok ? rect_rows_avxvnni<M, TF_K2> : rect_rows_avx2<M, TF_K2>)(base, row_stride, r0, R, C, kt, xin, qs, accf);
             else (avxvnni_ok ? rect_rows_avxvnni<M, TF_K25> : rect_rows_avx2<M, TF_K25>)(base, row_stride, r0, R, C, kt, xin, qs, accf);
             reduce();
             return;
@@ -827,6 +929,7 @@ struct Fwd4
     std::vector<Unit> units;
     std::vector<Ctr> c_prep, c_gu, c_act, c_down;
     std::vector<int> n_gu, n_down;
+    bool hybrid = false;                // the caller (worker 0) is on a P-core: E-core workers leave the short units to others
     std::atomic<int> next{0};
     // late-bound jobs (engine: NVMe->CPU picks): bound by the first unit that needs them, once their landing arrives
     const std::function<bool(int)>* bind = nullptr;
@@ -874,18 +977,38 @@ inline void spin_until(const std::atomic<int>& c, int target)
     while (c.load(std::memory_order_acquire) < target) { if (g_mwx) mwx_while_lt32(&c, target); else _mm_pause(); }
 }
 
+// The next unit for a worker (-1: none left). An E-core, several times slower than a P-core, takes gate/up and down units
+// only: every other worker waits for a job's prep and activations, and for the output.
+inline int take_unit(Fwd4& F, bool slow)
+{
+    const int nu = int(F.units.size());
+    if (!slow)
+    {
+        const int u = F.next.fetch_add(1, std::memory_order_relaxed);
+        return u < nu ? u : -1;
+    }
+    int u = F.next.load(std::memory_order_relaxed);
+    while (u < nu)
+    {
+        const uint8_t k = F.units[u].kind;
+        if (k == U_GU || k == U_DOWN) { if (F.next.compare_exchange_weak(u, u + 1, std::memory_order_relaxed)) return u; }
+        else { _mm_pause(); u = F.next.load(std::memory_order_relaxed); }
+    }
+    return -1;
+}
+
 inline void fwd4_fn(void* vc, int, int)
 {
+    static thread_local const bool slow = on_slow_core();       // the pool's threads are pinned
     Fwd4& F = *static_cast<Fwd4*>(vc);
     const Layer& L = *F.L;
     const int H = L.H, I = L.I, BH = H / 128, BI = I / 128;
     const size_t XH = size_t(H) * 2, XI = size_t(I) * 2;   // floats per slot (largest layout: 32 x 4 B per tile row)
-    const int nu = int(F.units.size());
     const bool i16 = F.mode == 2;
     while (true)
     {
-        const int ui = F.next.fetch_add(1, std::memory_order_relaxed);
-        if (ui >= nu) break;
+        const int ui = take_unit(F, slow && F.hybrid);
+        if (ui < 0) break;
         const Unit U = F.units[ui];
         if (U.kind != U_OUT && !job_ready(F, U.j))
         {
@@ -1089,10 +1212,17 @@ void moe_forward4(PoolT& pool, const Layer& L, const float* x, int ntok, const s
     {
         const int j0 = grp ? nram : 0, j1 = grp ? nj : nram;
         for (int j = j0; j < j1; ++j) for (int i = 0; i < F.jobs[j].m; ++i) for (int w = 0; w < 2; ++w) F.units.push_back({ U_PREP, uint8_t(w), uint16_t(j), uint16_t(i), 0 });
-        // gate/up: per job, band-major, g and u interleaved so the two halves of a 128-block finish together
-        for (int j = j0; j < j1; ++j) for (int b = 0; b < F.nbg; ++b) for (int c = 0; c < F.ncg; ++c) for (int w = 0; w < 2; ++w) F.units.push_back({ U_GU, uint8_t(w), uint16_t(j), uint16_t(b), uint16_t(c) });
-        for (int j = j0; j < j1; ++j) for (int b = 0; b < BI; ++b) F.units.push_back({ U_ACT, 0, uint16_t(j), uint16_t(b), 0 });
-        for (int j = j0; j < j1; ++j) for (int b = 0; b < F.nbd; ++b) for (int c = 0; c < F.ncd; ++c) F.units.push_back({ U_DOWN, 0, uint16_t(j), uint16_t(b), uint16_t(c) });
+        // gate/up: per job, band-major, g and u interleaved so the two halves of a 128-block finish together.
+        // An activation waits for every gate/up unit of its job, so a job's activations and down units come one job after
+        // its gate/up units: whoever reaches them finds them ready, and a worker that is slow with a unit (an E-core, a
+        // preempted thread) holds up nobody while other jobs have work
+        auto gu = [&](int j) { for (int b = 0; b < F.nbg; ++b) for (int c = 0; c < F.ncg; ++c) for (int w = 0; w < 2; ++w) F.units.push_back({ U_GU, uint8_t(w), uint16_t(j), uint16_t(b), uint16_t(c) }); };
+        auto ad = [&](int j) {
+            for (int b = 0; b < BI; ++b) F.units.push_back({ U_ACT, 0, uint16_t(j), uint16_t(b), 0 });
+            for (int b = 0; b < F.nbd; ++b) for (int c = 0; c < F.ncd; ++c) F.units.push_back({ U_DOWN, 0, uint16_t(j), uint16_t(b), uint16_t(c) });
+        };
+        for (int j = j0; j < j1; ++j) { gu(j); if (j > j0) ad(j - 1); }
+        if (j1 > j0) ad(j1 - 1);
     }
     if (F.wait)
     {
@@ -1108,6 +1238,8 @@ void moe_forward4(PoolT& pool, const Layer& L, const float* x, int ntok, const s
         }
     }
     for (int b = 0; b < BH; ++b) F.units.push_back({ U_OUT, 0, 0, uint16_t(b), 0 });
+    static thread_local const bool on_e = on_slow_core();
+    F.hybrid = !on_e;
     F.next.store(0, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     pool.run(&fwd4_fn, &F);

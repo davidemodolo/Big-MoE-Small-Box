@@ -52,7 +52,8 @@ def plan_layout(cores, cpu_lane: bool = True) -> CpuLayout:
     FPU-bound, so SMT siblings do not help them, while the NVMe readers mostly sit in pread. With SMT: main and
     controller share the first core, the lane takes one thread of every other core, the readers their siblings
     (on a 7600X: 0 / 6 / 1-5 / 7-11). On a hybrid CPU (P-cores with SMT, E-cores without) the same split is made over the
-    P-cores and the E-cores join the readers: an E-core holding one of the lane's last units stalls the layer.
+    P-cores and the E-cores join both: the lane's work queue knows them (ft_n135.h, take_unit), and reading at the drive's
+    full speed beside it slows neither.
     Without SMT the readers share the last lane CPUs."""
     if not cores:
         raise ValueError("no CPUs")
@@ -64,8 +65,8 @@ def plan_layout(cores, cpu_lane: bool = True) -> CpuLayout:
     smt = [c for c in cores if len(c.threads) >= 2]
     if len(smt) >= 4:
         lay = plan_layout(smt, cpu_lane)
-        return CpuLayout(lay.main, lay.controller, lay.lane,
-                         lay.readers + tuple(t for c in cores if len(c.threads) < 2 for t in c.threads))
+        e = tuple(t for c in cores if len(c.threads) < 2 for t in c.threads)
+        return CpuLayout(lay.main, lay.controller, lay.lane + e if cpu_lane else (), lay.readers + e)
     flat = [t for c in cores for t in c.threads]
     rest = flat[2:] or flat
     return CpuLayout(main=(flat[0],), controller=flat[1 % len(flat)], lane=tuple(rest) if cpu_lane else (),

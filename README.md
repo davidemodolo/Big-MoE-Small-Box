@@ -20,7 +20,8 @@ server and scheduler (OpenAI and Anthropic APIs, tool calling, reasoning, struct
 A fork of [casper-hansen/Big-MoE-Small-Box](https://github.com/casper-hansen/Big-MoE-Small-Box) (Apache-2.0). Changes:
 
 - DeepSeek's mode `nvme` runs on CPUs without AVX-512: the CPU lane decodes K 2 and K 2.5 experts with AVX2 or AVX-VNNI.
-- On Intel hybrid CPUs the CPU lane uses the P-cores and the E-cores serve NVMe reads.
+- On Intel hybrid CPUs the CPU lane uses the P-cores and the E-cores. With that, its AVX2 K 2 kernel and the order of its
+  work units, an i5-12600K computes an expert in 0.43 ms instead of 0.55.
 - DeepSeek's RAM expert tier shrinks with `--memory-gb`.
 - In mode `nvme`, chunks of a long DeepSeek prompt that cannot reach the answer through the upper layers run 20 MoE
   layers instead of 39 ([docs/architecture.md](docs/architecture.md#prefill)).

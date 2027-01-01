@@ -1,6 +1,7 @@
 // FreeToken CPU tier core (AVX2 mul1 K=3 expert kernels, pool, reference). See ft_mul1_avx2.cpp for notes.
 #pragma once
 #include "penv.h"
+#include <cpuid.h>
 #include <immintrin.h>
 #include <pthread.h>
 #include <sched.h>
@@ -444,6 +445,13 @@ __attribute__((target("mwaitx"))) inline void mwx_while_mask64(const void* p, ui
 {
     _mm_monitorx(const_cast<void*>(p), 0, 0);
     if ((__atomic_load_n(static_cast<const uint64_t*>(p), __ATOMIC_ACQUIRE) & need) != need) _mm_mwaitx(2, 0, g_mwx);
+}
+
+// The calling (pinned) thread runs on an E-core of a hybrid Intel CPU (cpuid leaf 0x1A).
+inline bool on_slow_core()
+{
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    return __get_cpuid_count(0x1A, 0, &a, &b, &c, &d) && (a >> 24) == 0x20;
 }
 
 struct Pool

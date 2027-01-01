@@ -161,7 +161,8 @@ has a fixed size (46.0 GiB in mode `nvme`, 47.5 GiB in `nvme-exact`), because si
 by several GiB between identical starts.
 
 The default CPU layout (`cpus.py`) puts the GPU-feeding thread and the planner's controller on the first core, the CPU
-lane on one thread of every other core and the NVMe readers on their SMT siblings. vLLM's API server may use every CPU
+lane on one thread of every other core and the NVMe readers on their SMT siblings. On an Intel hybrid CPU that is the
+P-cores' layout, and the E-cores serve both the lane and the readers. vLLM's API server may use every CPU
 but the model thread's.
 
 ## Verification

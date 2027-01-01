@@ -35,8 +35,8 @@ MODES = ("nvme", "nvme-exact")
 SPECULATION = ("dspark", "none")
 KV_BYTES_PER_TOKEN = 3209   # FP16 K/V plus the DSpark drafter's, per token of a cached page
 PLANNER_COST = "0.17,0.023,0.36,0.145,0.42,0.12,0.40,0.25,1.36,0.75"   # ms per expert, see Pol in nv2_host.cpp
-# the AVX2 / AVX-VNNI trellis kernel takes longer per expert (the fifth value; tests/native/cpu_lane.cpp, 5 P-cores of an i5-12600K)
-PLANNER_COST_AVX2 = "0.17,0.023,0.36,0.145,0.54,0.12,0.40,0.25,1.36,0.75"
+# the fifth value with the AVX2 / AVX-VNNI trellis kernels (tests/native/cpu_lane.cpp; 5 P-cores + 4 E-cores of an i5-12600K)
+PLANNER_COST_AVX2 = "0.17,0.023,0.36,0.145,0.43,0.12,0.40,0.25,1.36,0.75"
 VBMI_FLAGS = {"avx512f", "avx512bw", "avx512vl", "avx512vbmi", "avx512_vnni"}
 MAX_BATCH_SIZE = 4
 RC_INTERVAL = 256     # mode nvme: tokens between recurrent checkpoints while decoding (exllamav3's own: 2048)
