@@ -261,7 +261,7 @@ __attribute__((always_inline)) inline void tile_accum(const uint8_t* tile, const
 
 // swz = 1: block-contiguous copy ([n/128][k/16][8 tiles]) so each work unit streams one contiguous run
 // tb / tf (store v2): tile bytes (32 * K) and trellis format (n135 TF_*: 0 = K 2, 1 = K 2.5, 2 = K 3). Only the n135 p16
-// VBMI kernel decodes formats other than K 3 (the AVX2 / ft_core kernels are K 3 only).
+// kernels decode formats other than K 3 (the ft_core kernels are K 3 only).
 struct Mat { const uint8_t* tr; const uint16_t* suh; const uint16_t* svh; int k, n; int swz = 0; int tb = TILE_BYTES; int tf = 2; };
 
 int PF_DIST = 6;
