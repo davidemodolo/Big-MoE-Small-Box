@@ -1,10 +1,14 @@
 """bigmoe.vllm without the GPU: the serve command line, the GLM template overlay, the ASGI middlewares, the image
-placeholder splice, the context rule, the executor's chunk plan and job handling, and (with vLLM installed and
-BIGMOE_TEST_MODEL_DIR set) vLLM's scheduler driving the FakeEngine: admission by page capacity, chunked prefill under the
+placeholder splice, the context rule, the executor's chunk plan and job handling, and (with vLLM installed, on a
+tiny random checkpoint or BIGMOE_TEST_MODEL_DIR) vLLM's scheduler driving the FakeEngine: admission by page capacity, chunked prefill under the
 token budget, prefix-cache hits, speculative tokens scheduled and accounted by vLLM, engine-side failures."""
 import asyncio
+import atexit
+import functools
 import json
 import os
+import shutil
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -442,13 +446,21 @@ def test_context_room(monkeypatch):
         TokenizeParams._bigmoe_room = None
 
 
+@functools.lru_cache(maxsize=1)
+def tiny_model_dir() -> str:
+    """A tiny random DeepSeek-V4.1 (config and tokenizer are all the fake engine reads)."""
+    pytest.importorskip("exllamav3")
+    import tiny_dsv41
+    d = tempfile.mkdtemp(prefix="bigmoe-tiny-")
+    atexit.register(shutil.rmtree, d, ignore_errors=True)
+    return tiny_dsv41.make(d, vocab_size=4096)
+
+
 def fake_llm(monkeypatch, *, chunk=64, batch=4, spec=0, policy="fcfs", **cfg):
     """vLLM's LLM (in-process EngineCore) with BoxScheduler + BoxWorker over a FakeEngine, configured as serve.py
     configures the real servers (budget: one chunk beside every decode and its drafts)."""
     pytest.importorskip("vllm")
-    model = os.environ.get("BIGMOE_TEST_MODEL_DIR")
-    if not model or not Path(model, "config.json").is_file():
-        pytest.skip("BIGMOE_TEST_MODEL_DIR (a DeepSeek-V4.1 checkpoint directory) not set")
+    model = os.environ.get("BIGMOE_TEST_MODEL_DIR") or tiny_model_dir()
     monkeypatch.setenv("BIGMOE_VLLM_ENGINE", "fake")
     monkeypatch.setenv("BIGMOE_FAKE_ENGINE", json.dumps(dict(cfg, chunk=chunk, spec=bool(spec), max_batch=batch)))
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
