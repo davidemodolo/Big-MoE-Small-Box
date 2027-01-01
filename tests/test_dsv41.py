@@ -101,6 +101,12 @@ def test_launch_cpu_lane(tmp_path, monkeypatch):
         box.backend.check(box)
 
 
+def test_ram_tier_follows_memory_gb(tmp_path, monkeypatch):
+    tier = lambda **kw: spec_for(tmp_path, monkeypatch, **kw)[1].env["DSV41_NV_RAM_GB"]
+    assert tier() == "46.0" and tier(mode="nvme-exact") == "47.5"
+    assert tier(memory_gb=50) == "40.0" and tier(memory_gb=60) == "46.0"
+
+
 def test_x16_layers(tmp_path, monkeypatch):
     _, spec = spec_for(tmp_path, monkeypatch)   # off by default
     assert not any("NV_X16" in k for k in spec.env)
