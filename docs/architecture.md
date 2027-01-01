@@ -63,6 +63,16 @@ RAM, plus, once a layer's routing is known, its NVMe-only experts:
 
 Mode `nvme-exact` and GLM stage every expert.
 
+In mode `nvme` the early chunks of a long DeepSeek prompt also stop halfway (`engine/prefill_skip.py`). The layers after
+the last K/V source (layer 20 of 40) own no compressed pool: they read layer 20's and keep a 128-token window of their
+own, so what they compute for a position far from the prompt's end never reaches the answer. The window compounds through
+the 19 layers, so the bound is 19 x 128 = 2,432 tokens, plus a page for states that are moved back: a chunk that ends at
+least 2,688 tokens before the prompt's end runs 20 MoE layers instead of 39, and the logits after the prompt differ only
+by the rounding of other MoE batches. With the default 8,192-token chunks that starts at prompts just over 8,192 tokens, whose
+first chunk is shortened to where the last 2,688 tokens begin. The checkpoint stored at such a chunk's end lacks the
+upper layers' windows, so it is offered only to a prompt that goes on for 2,688 tokens past it. It is off with
+`disk_cache`, and `DSV41_EC_PREFILL_SKIP=0` turns it off.
+
 exllamav3 runs a prompt's last partial page as a forward of its own, so that a follow-up can resume at the page
 boundary from a recurrent checkpoint (`engine/last_page.py`). GLM keeps that split only for tails of up to 63 tokens,
 which take the per-pick path; a longer split would cost a whole extra staged forward. DeepSeek's recurrent state can

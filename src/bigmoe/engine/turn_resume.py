@@ -24,7 +24,7 @@ import sys
 import time
 from collections import OrderedDict
 
-from . import last_page
+from . import last_page, prefill_skip
 
 STATS = {"stashed": 0, "stash_skipped": 0, "kept": 0, "covered": 0, "evicted": 0,
          "resumed": 0, "resumed_tokens": 0, "resumed_exact": 0, "resumed_moved": 0, "not_better": 0, "missed": 0,
@@ -92,6 +92,7 @@ def floor_of(comps: list) -> int:
 def capture(job, kind: str):
     """Stash the job's recurrent state at its K/V position."""
     import torch
+    from exllamav3.constants import PAGE_SIZE
     if not CONFIG["entries"] or getattr(job, "_bigmoe_no_turn", False):
         return
     gen, rs = job.generator, job.recurrent_state
@@ -106,6 +107,8 @@ def capture(job, kind: str):
     pos = int(seq.kv_position)
     if pos <= 0:
         return
+    if not prefill_skip.settled(job, pos - PAGE_SIZE):      # stopped inside a long prompt (prefill_skip.py)
+        return _why("stash_skipped", "prefill skip")
     _own(gen)
     comps = list(rs.components)
     why = last_page.cannot_move(comps, pos)
@@ -263,6 +266,7 @@ def resume(job, planned):
             job.last_recurrent_checkpoint_pos = None
         raise
     seq.kv_position = d
+    job._bigmoe_stale = 0              # an entry's state is right in every layer
     job.cached_tokens += d - C
     STORE.move_to_end(key)
     STATS["resume_ms"] = round(STATS["resume_ms"] + (time.perf_counter() - t0) * 1e3, 1)

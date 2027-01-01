@@ -18,6 +18,7 @@ import os
 import time
 
 from .. import serving
+from ..engine import prefill_skip
 
 PAGE_SIZE = 256
 
@@ -531,7 +532,8 @@ class ExlEngine:
                 limit = J._BIGMOE_LAST_PAGE_MAX
         except ImportError:
             pass
-        return plan_chunk(num_computed, num_new, num_tokens, self.gen.max_chunk_size, recurrent, limit,
+        cap = prefill_skip.chunk_cap(num_computed, num_tokens - 1, self.gen.max_chunk_size)
+        return plan_chunk(num_computed, num_new, num_tokens, cap, recurrent, limit,
                           hold_last=self.drafting)
 
     def has_work(self) -> bool:

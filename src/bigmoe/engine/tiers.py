@@ -13,7 +13,7 @@
 Variables (<prefix>NAME, env.py): NV_STORE (the store's .bin), EC_RESERVE_GB (VRAM left to torch, 2.5),
 EC_STAGE_SLOTS or EC_STAGE_GB (staging buffer size; 0: no staged prefill), EC_STAGE_MIN (picks per layer call that
 stage, 8192), EC_ELASTIC_GB (VRAM lent to a prefill, 0), EC_WARM (JSON {layer key: [score per expert]}),
-EC_WARM_PREFILL (0).
+EC_WARM_PREFILL (0), EC_PREFILL_SKIP (prefill_skip.py, 0).
 """
 import ctypes
 import gc
@@ -27,6 +27,7 @@ import traceback
 import numpy as np
 import torch
 
+from . import prefill_skip
 from .ec import ext as _ext
 from .env import env
 
@@ -433,6 +434,10 @@ class Pool:
             self.slot_np = self.slotof.cpu().numpy()    # stable during prefill (no admission)
             if self.warm_prefill is not None:
                 self.slot_np = self.warm_prefill.begin(e, self.slot_np)
+            self.stop_li = prefill_skip.stop_layer()
+            if self.stop_li is not None:                # the layers this forward skips: nothing to pin, read or stage
+                self.slot_np = self.slot_np.copy()
+                self.slot_np[self.stop_li:] = 0
             e.stage_begin(torch.from_numpy(np.ascontiguousarray(self.slot_np)), li)
             self._st_open = True
             self.stage_stats["forwards"] += 1
@@ -460,7 +465,8 @@ class Pool:
         self.stage_stats["layers"] += 1; self.stage_stats["experts"] += len(take)
         if self.warm_prefill is not None:
             self.warm_prefill.before_stage((li + 1) % 2)   # drain only an out-of-order same-buffer read-ahead
-        self.pending = self.nv2.stage_submit(li + 1, (li + 1) % 2)   # next layer, other buffer, overlaps this layer
+        # next layer, other buffer, overlaps this layer
+        self.pending = None if li + 1 == self.stop_li else self.nv2.stage_submit(li + 1, (li + 1) % 2)
 
     def _elastic_enter(self, ntok=None):
         """Prefill: evict + disable the flex chunks' slots, hand their memory back to torch (activations of big
@@ -568,6 +574,7 @@ class Pool:
                 "warm_prefill": self.warm_prefill.summary() if self.warm_prefill is not None else None,
                 "last_page": _last_page_stats(),
                 "turn_resume": _turn_resume_stats(),
+                "prefill_skip": prefill_skip.summary(),
                 "picks_hist": dict(sorted(self.size_hist.items()))}
 
 
@@ -745,6 +752,8 @@ def attach(model):
         log(last_page.apply(p.stage_min, p.topk, rewinds))
         if rewinds:      # the next request of a conversation resumes where the last one stopped
             from . import turn_resume
+            if env("EC_PREFILL_SKIP", "0") == "1":
+                log(prefill_skip.install(model))
             log(turn_resume.install(TURN_CKPTS))
     log(f"pool: {len(mods)} MoE layers (experts {p.first}..{p.first + p.E - 1}), {p.S} slots x {p.rec / 1e6:.2f} MB = "
         f"{p.S * p.rec / GiB:.2f} GiB ({p.S / len(mods):.1f}/layer), {'uniform' if p.uniform else 'per-layer'} geometry, "
