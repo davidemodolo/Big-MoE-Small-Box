@@ -110,6 +110,8 @@ def build(d: Path, src: Path):
 
 
 def start(d: Path, mode: str, batch: int):
+    from bigmoe import system
+    from bigmoe.cpus import format_cpus, plan_layout
     c = json.loads((d / "exl3/config.json").read_text())["text_config"]
     experts, layers = c["n_routed_experts"], c["num_hidden_layers"]
     rnd = random.Random(0)
@@ -117,11 +119,13 @@ def start(d: Path, mode: str, batch: int):
                                              for i in range(layers)}))
     slot = -(-(d / "experts.bin").stat().st_size // (experts * layers))
     home = Path(os.environ.get("BIGMOE_HOME", Path.home() / ".cache/bigmoe"))
+    lay = plan_layout(system.cpu_cores())
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DSV41_", "EXL3_", "BIGMOE_"))}
     env.update(BIGMOE_ENGINE_PREFIX="DSV41_", DSV41_NV_CPU=str(int(mode != "exact")), DSV41_EC_RESERVE_GB="3.0",
                DSV41_NV_POL="9,9,9,9,0.01,0.001,9,0.001,0.001,0.001", DSV41_EC_STAGE_SLOTS=str(experts),
                DSV41_EC_STAGE_MIN="512", DSV41_EC_ELASTIC_GB="0.001", DSV41_NV_RAM_GB=f"{96 * slot / 2 ** 30:.5f}",
-               DSV41_MAIN_CPUS="0", DSV41_NV_CTL_CPU="1", DSV41_NV_CPU_CPUS="2,4,6", DSV41_NV_READER_CPUS="3,5,7",
+               DSV41_MAIN_CPUS=format_cpus(lay.main), DSV41_NV_CTL_CPU=str(lay.controller),
+               DSV41_NV_CPU_CPUS=format_cpus(lay.lane), DSV41_NV_READER_CPUS=format_cpus(lay.readers),
                DSV41_NV_SLRU="80", DSV41_RC_INTERVAL="256", DSV41_EC_WARM=str(d / "warm.json"), DSV41_MAX_RQ_TOKENS="4096",
                EXL3_DSPARK_CONF="0.0", DSV41_NV_STORE=str(d / "experts.bin"), STRESS_SERVER=str(slot),
                BIGMOE_HOME=str(d / "home"), BIGMOE_MM="1", BIGMOE_MM_DISK_DIR=str(d / "home/mm"), BIGMOE_MM_DISK_MB="64",

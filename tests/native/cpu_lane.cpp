@@ -109,7 +109,7 @@ static int bench(const std::string& spec, double secs)
             L.ex[e] = { { b, scale.data(), scale.data(), H, I, 0, TF_TB[f], f }, { b + mb, scale.data(), scale.data(), H, I, 0, TF_TB[f], f },
                         { b + 2 * mb, scale.data(), scale.data(), I, H, 0, TF_TB[f], f } };
         }
-        for (int m : { 1, 3 })
+        for (auto [m, picks] : { std::pair{ 1, 1 }, { 1, 4 }, { 1, 12 }, { 2, 4 }, { 3, 4 } })
         {
             std::vector<float> x(size_t(m) * H), out(size_t(m) * H);
             for (auto& v : x) v = float(int(rng() % 2001) - 1000) * 1e-3f;
@@ -117,13 +117,13 @@ static int bench(const std::string& spec, double secs)
             while (now() - t0 < secs)
             {
                 std::vector<std::vector<std::pair<int, float>>> route(m);
-                for (int j = 0; j < 4; ++j, e = (e + 1) % E) for (int i = 0; i < m; ++i) route[i].push_back({ e, 0.25f });
+                for (int j = 0; j < picks; ++j, e = (e + 1) % E) for (int i = 0; i < m; ++i) route[i].push_back({ e, 1.0f / picks });
                 const double a = now();
                 moe_forward4(pool, L, x.data(), m, route, out.data(), 2);
-                ms.push_back((now() - a) * 1e3 / 4);
+                ms.push_back((now() - a) * 1e3 / picks);
             }
             std::sort(ms.begin(), ms.end());
-            printf("K %s  %d token(s)/expert: median %.3f  p95 %.3f ms per expert\n", f == TF_K2 ? "2  " : "2.5", m, ms[ms.size() / 2], ms[ms.size() * 95 / 100]);
+            printf("K %s  %d token(s)/expert, %2d experts a call: median %.3f  p95 %.3f ms per expert\n", f == TF_K2 ? "2  " : "2.5", m, picks, ms[ms.size() / 2], ms[ms.size() * 95 / 100]);
         }
         free(all);
     }

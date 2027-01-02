@@ -44,12 +44,16 @@ def build(d: Path, bits: str):
 
 
 def run(d: Path, mode: str, skip: str):
+    from bigmoe import system
+    from bigmoe.cpus import format_cpus, plan_layout
+    lay = plan_layout(system.cpu_cores())
     kernels = Path(os.environ.get("BIGMOE_HOME", Path.home() / ".cache/bigmoe")) / "kernels"
     env = dict(BIGMOE_ENGINE_PREFIX="DSV41_", DSV41_NV_CPU=str(int(mode == "nvme")), DSV41_EC_RESERVE_GB="3.0",
                DSV41_NV_POL="9,9,9,9,0.01,0.001,9,0.001,0.001,0.001",       # the planner prefers the CPU lane
                DSV41_EC_STAGE_SLOTS=str(E), DSV41_EC_STAGE_MIN="512", DSV41_EC_ELASTIC_GB="0.001",
-               DSV41_NV_RAM_GB="0.021", DSV41_MAIN_CPUS="0", DSV41_NV_CTL_CPU="1", DSV41_NV_CPU_CPUS="2,4,6",
-               DSV41_NV_READER_CPUS="3,5,7", DSV41_NV_SLRU="80", DSV41_RC_INTERVAL="256", DSV41_EC_WARM=str(d / "warm.json"),
+               DSV41_NV_RAM_GB="0.021", DSV41_MAIN_CPUS=format_cpus(lay.main), DSV41_NV_CTL_CPU=str(lay.controller),
+               DSV41_NV_CPU_CPUS=format_cpus(lay.lane), DSV41_NV_READER_CPUS=format_cpus(lay.readers),
+               DSV41_NV_SLRU="80", DSV41_RC_INTERVAL="256", DSV41_EC_WARM=str(d / "warm.json"),
                EXL3_DSPARK_CONF="0.0")
     for n in ("ec", "nv2", "x16"):
         env[f"BIGMOE_{n.upper()}_BUILD"] = str(max(kernels.glob(f"bigmoe_{n}-*"), key=os.path.getmtime))
