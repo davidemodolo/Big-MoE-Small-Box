@@ -210,6 +210,7 @@ class ExlEngine:
         self.draft_rows: list = []           # job ids of the drafted rows, in order (calibration / sparse head)
         self.draft_limit: dict = {}
         self.t_draft = 0.0
+        self.draft_window = None             # engine/draft_window.py
         self.stats = {"requests": 0, "completion_tokens": 0,
                       "scheduler": {"steps": 0, "reserved": 0, "no_pages": 0, "requeue_waits": 0,
                                     "prefill_tokens": 0, "verify_steps": 0, "drafts_dropped": 0}}
@@ -293,6 +294,9 @@ class ExlEngine:
                              recurrent_cache_size=int(a.recurrent_cache_size * 1024 ** 3),
                              recurrent_checkpoint_interval=int(os.environ.get(f"{self.prefix}RC_INTERVAL", "0")) or None,
                              **serving.prefix_cache_tiers(a))
+        if self.draft_model is not None and os.environ.get(f"{self.prefix}DRAFT_WINDOW") == "auto":
+            from ..engine import draft_window
+            self.draft_window = draft_window.install(self.draft_model)
         if self.backend == "glm53" and a.ngram_match_min:
             from exllamav3.generator.generator import Generator as G
             from exllamav3.generator.job import Job
@@ -682,7 +686,8 @@ class ExlEngine:
         jobs = [r.job for r in rows]
         if draft_tokens is None or [id(j) for j in jobs] != self.draft_rows:
             g._draft_conf_round = None           # the calibrator labels only the round it drafted
-        t0 = time.perf_counter()
+        grammar_cut = any(r.req_id in self.draft_limit for r in rows)
+        n0, t0 = len(results), time.perf_counter()
         try:
             with self._only(jobs):
                 g.iterate_gen(results, draft_tokens)
@@ -694,6 +699,10 @@ class ExlEngine:
                 if r.job in g.active_jobs:
                     g.reap_failed_job(r.job, e, results)
             return
+        if self.draft_window is not None and len(rows) == 1 and not grammar_cut:
+            n = sum(x["token_ids"].numel() for x in results[n0:] if x.get("token_ids") is not None)
+            if n:
+                self.draft_window.observe(k, (self.t_draft + time.perf_counter() - t0) * 1e3, min(k, n - 1))
         if draft_tokens is not None:
             self.stats["scheduler"]["verify_steps"] += 1
             if g.sparse_head is not None:
@@ -825,6 +834,8 @@ class ExlEngine:
         st["prefix_cache"] = self.gen.get_cache_stats()
         st["gpu"] = serving.gpu_memory_stats()
         st["vision"] = self.vision.summary() if self.vision is not None else None
+        if self.draft_window is not None:
+            st["draft_window"] = self.draft_window.summary()
         if self.tiers is not None:
             st["tiers"] = self.tiers.summary()
         if self.backend == "glm53" and self.args.ngram_match_min:
@@ -850,6 +861,25 @@ class ExlEngine:
         from ..engine import nv2
         nv2.ext().set_read_rate(float(mbps))
         return {"read_rate_mbps": mbps}
+
+    def nv2_trace(self, on: int = 1) -> dict:
+        """Routing trace of the decode steps (diagnostics; format: nv2_host.cpp, trace_on): on=1 starts it, on=0 ends it
+        and saves it in the results directory."""
+        import numpy as np
+        from ..engine import nv2
+        from ..paths import Home
+        ext = nv2.ext()
+        if on:
+            ext.trace_set(0)        # drops an earlier one
+            ext.trace_set(1)
+            return {"trace": "on"}
+        t = ext.trace_take().numpy()
+        ext.trace_set(0)
+        d = Home(os.environ.get("BIGMOE_HOME")).results
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / f"routing-{time.strftime('%Y%m%d-%H%M%S')}.npy"
+        np.save(path, t)
+        return {"trace": "off", "path": str(path), "ints": int(t.size)}
 
     def cpu_switch(self, on: int = 1) -> dict:
         """Runtime CPU-lane switch (mode nvme): on=0 puts every pick on the GPU path (bit-exact), for A/B runs."""

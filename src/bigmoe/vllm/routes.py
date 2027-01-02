@@ -6,7 +6,7 @@ allowlisted by serve.py through VLLM_PLUGINS), plus the SSE keepalive middleware
   /generate                         SGLang-shaped generation on token ids (bigmoe bench, verify) and teacher-forced
                                     logprobs (return_logprob)
   /kl_capture /kl_force /kl_teacher quality tools (models/dsv41/tools)
-  /nv_verify /nv2_rate /cpu         shared-engine diagnostics
+  /nv_verify /nv2_rate /nv2_trace /cpu   shared-engine diagnostics
 
 The engine lives in the EngineCore process: every route reaches it through engine_client.collective_rpc("bigmoe_call",
 ...) (worker.BoxWorker.bigmoe_call), which EngineCore runs between two steps.
@@ -253,6 +253,10 @@ class BigmoeRoutes:
         @r.get("/nv2_rate")
         async def nv2_rate(req: Request, mbps: float = 0.0):
             return JSONResponse(await call(req, "nv2_rate", mbps))
+
+        @r.get("/nv2_trace")
+        async def nv2_trace(req: Request, on: int = 1):
+            return JSONResponse(await call(req, "nv2_trace", on))
 
         @r.get("/cpu")
         async def cpu_switch(req: Request, on: int = 1):

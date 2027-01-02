@@ -22,17 +22,21 @@ A fork of [casper-hansen/Big-MoE-Small-Box](https://github.com/casper-hansen/Big
 - DeepSeek's mode `nvme` runs on CPUs without AVX-512: the CPU lane decodes K 2 and K 2.5 experts with AVX2 or AVX-VNNI.
 - On Intel hybrid CPUs the CPU lane uses the P-cores and the E-cores. With that, its AVX2 K 2 kernel and the order of its
   work units, an i5-12600K computes an expert in 0.43 ms instead of 0.55.
-- DeepSeek's RAM expert tier shrinks with `--memory-gb`.
+- DeepSeek's RAM expert tier follows `--memory-gb`, below and above the default.
 - Past 16,384 tokens of context, a DeepSeek decode step no longer waits for the GPU twice in each of 4 attention layers
   (`src/bigmoe/engine/index_select.py`).
 - In mode `nvme`, chunks of a long DeepSeek prompt that cannot reach the answer through the upper layers run 20 MoE
   layers instead of 39 ([docs/architecture.md](docs/architecture.md#prefill)).
+- Off by default, not measured with the real model yet: `-e DSV41_DRAFT_WINDOW=auto` chooses how many drafted tokens to
+  verify from what each one costs on the box (`src/bigmoe/engine/draft_window.py`).
 - With several sequences at once (`-ambs` above 1, GLM's default), a queued request that had reserved cache pages could
   block the queue for good; its pages now go back.
 
 The AVX2 kernels are checked bit for bit against a scalar reference, and the engine on a tiny random model of the same
-architecture (`tests/gpu_tiny_engine.py`; through the HTTP server, `tests/gpu_server_stress.py`), but nothing here is
-measured with the real model yet. The results below are upstream's, on a CPU with AVX-512.
+architecture (`tests/gpu_tiny_engine.py`; through the HTTP server, `tests/gpu_server_stress.py`). The real model runs on an
+RTX 3090, an i5-12600K and 32 GB of RAM (`--memory-gb 15` to `25`) at 4.7 to 6.2 tok/s on three short prompts, limited by
+NVMe reads; its quality and its speed with 64 GB are not measured yet. The results below are upstream's, on a CPU with
+AVX-512.
 `python -m bigmoe.models.dsv41.tools.ab --out DIR` measures what each change is worth on a box.
 
 ## Quick start

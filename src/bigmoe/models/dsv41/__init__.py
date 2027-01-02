@@ -267,8 +267,8 @@ class DSV41(ModelBackend):
             env[spec.env_var] = str(box.runtime.kernel_dirs([spec], box.arch)[spec.name])
         if float(o.frontend_extra_ram_gb) > 0:
             # a tier sized from the cgroup's free memory at start varies by several GiB between identical starts
-            # 46.0 / 47.5 GiB at the default cap of 56; a lower memory_gb shrinks the tier with it
-            env["DSV41_NV_RAM_GB"] = f"{max(4.0, min(56.0, box.memory_gb) - (10.0 if nvme else 8.5)):.1f}"
+            # 46.0 / 47.5 GiB at the default cap of 56; the tier follows memory_gb in both directions
+            env["DSV41_NV_RAM_GB"] = f"{max(4.0, box.memory_gb - (10.0 if nvme else 8.5)):.1f}"
         elif not system.systemd_scope_available():
             env["DSV41_NV_RAM_GB"] = f"{max(4.0, box.memory_gb - 12.5):.1f}"
         env.update(multimodal_env(box, self.name))
