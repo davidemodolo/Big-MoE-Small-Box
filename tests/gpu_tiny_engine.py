@@ -100,9 +100,10 @@ def run(d: Path, mode: str, skip: str):
         out[n] = (toks, first[0].clone())
     st = {}
     if mode != "ref":
+        from bigmoe.engine import index_select
         s = tiers.summary()[0]
         st = {"verify": e.nv_verify(64), "host": s["nv2"]["host"], "stage": s["vram"]["stage"],
-              "skip": s["vram"]["prefill_skip"]}
+              "skip": s["vram"]["prefill_skip"], "index": dict(index_select.STATS)}
     torch.save((out, st), str(d / f"{mode}{skip}.pt"))
     sys.stdout.flush()
     os._exit(0)                # (the engine's threads)
@@ -117,11 +118,13 @@ def compare(d: Path):
         same = {n: sum(a == b for a, b in zip(ref[n][0], out[n][0])) for n in ref}
         h = st.get("host", {})
         print(f"{name:8s} first logits' max difference {diff}, equal tokens of 48 {same}, CPU experts {h.get('cpu_experts')}, "
-              f"staged {st.get('stage', {}).get('experts')}, skip {st.get('skip')}")
+              f"staged {st.get('stage', {}).get('experts')}, skip {st.get('skip')}, index {st.get('index')}")
         if st:
             v = st["verify"][0] if isinstance(st["verify"], list) else st["verify"]
+            assert st["index"]["whole_pool"] > 0, "index selection"
             assert not any(v[k] for k in ("vram_bad", "ram_bad", "table_bad", "dev_bad_rows")) and not h["read_err"], v
         assert max(diff.values()) <= (0.0 if name == "exact0" else 0.1), name
+        assert name != "exact0" or all(v == 48 for v in same.values()), "decode"
         assert ("nvme" in name) == bool(h.get("cpu_experts")), "CPU lane"
     assert got["nvme1"][1]["skip"]["dead_chunks"] == 6
     print("ok")
