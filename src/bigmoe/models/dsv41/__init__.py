@@ -259,6 +259,7 @@ class DSV41(ModelBackend):
         if nvme:
             env["DSV41_NV_CPU_CPUS"] = format_cpus(lay.lane)
             env["DSV41_EC_WARM_PREFILL"] = "1"     # engine/warm_prefill.py
+            env["DSV41_EC_PREFILL_SKIP"] = "1"     # engine/prefill_skip.py
             env["DSV41_NV_SLRU"] = "80"            # RAM tier: segmented LRU, 80 % of the slots for reused experts
             env["DSV41_RC_INTERVAL"] = str(RC_INTERVAL)
             env.update(engine.x16_env("DSV41_", o.x16_layers))

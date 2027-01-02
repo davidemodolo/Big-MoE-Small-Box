@@ -158,8 +158,9 @@ def test_store_v2_mixed_sizes(odirect_dir, tmp_path):
 
 def test_warm_prefill_in_mode_nvme(tmp_path, monkeypatch):
     _, spec = spec_for(tmp_path, monkeypatch)
-    assert spec.env["DSV41_EC_WARM_PREFILL"] == "1"
+    assert spec.env["DSV41_EC_WARM_PREFILL"] == "1" and spec.env["DSV41_EC_PREFILL_SKIP"] == "1"
     _, spec = spec_for(tmp_path, monkeypatch, mode="nvme-exact")
+    assert "DSV41_EC_PREFILL_SKIP" not in spec.env
     assert "DSV41_EC_WARM_PREFILL" not in spec.env   # exllamav3's prefill
 
 def test_api_server_ram(tmp_path, monkeypatch):

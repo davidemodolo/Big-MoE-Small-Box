@@ -18,6 +18,7 @@ import os
 import time
 
 from .. import serving
+from ..engine import prefill_skip
 
 PAGE_SIZE = 256
 
@@ -513,6 +514,10 @@ class ExlEngine:
 
     cancel = release
 
+    def active_ids(self) -> list:
+        """The requests that hold pages."""
+        return [rid for rid, r in self.reqs.items() if r.job is not None and r.job in self.gen.active_jobs]
+
     def cached_of(self, req_id: str) -> int:
         r = self.reqs.get(req_id)
         return int(r.cached or 0) if r is not None else 0
@@ -531,7 +536,8 @@ class ExlEngine:
                 limit = J._BIGMOE_LAST_PAGE_MAX
         except ImportError:
             pass
-        return plan_chunk(num_computed, num_new, num_tokens, self.gen.max_chunk_size, recurrent, limit,
+        cap = prefill_skip.chunk_cap(num_computed, num_tokens - 1, self.gen.max_chunk_size)
+        return plan_chunk(num_computed, num_new, num_tokens, cap, recurrent, limit,
                           hold_last=self.drafting)
 
     def has_work(self) -> bool:
@@ -988,6 +994,9 @@ class FakeEngine:
         self.drafts.pop(req_id, None)
 
     cancel = release
+
+    def active_ids(self):
+        return [rid for rid, r in self.reqs.items() if r["active"]]
 
     def cached_of(self, req_id):
         r = self.reqs.get(req_id)

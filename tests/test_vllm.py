@@ -1,10 +1,14 @@
 """bigmoe.vllm without the GPU: the serve command line, the GLM template overlay, the ASGI middlewares, the image
-placeholder splice, the context rule, the executor's chunk plan and job handling, and (with vLLM installed and
-BIGMOE_TEST_MODEL_DIR set) vLLM's scheduler driving the FakeEngine: admission by page capacity, chunked prefill under the
+placeholder splice, the context rule, the executor's chunk plan and job handling, and (with vLLM installed, on a
+tiny random checkpoint or BIGMOE_TEST_MODEL_DIR) vLLM's scheduler driving the FakeEngine: admission by page capacity, chunked prefill under the
 token budget, prefix-cache hits, speculative tokens scheduled and accounted by vLLM, engine-side failures."""
 import asyncio
+import atexit
+import functools
 import json
 import os
+import shutil
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -442,13 +446,21 @@ def test_context_room(monkeypatch):
         TokenizeParams._bigmoe_room = None
 
 
+@functools.lru_cache(maxsize=1)
+def tiny_model_dir() -> str:
+    """A tiny random DeepSeek-V4.1 (config and tokenizer are all the fake engine reads)."""
+    pytest.importorskip("exllamav3")
+    import tiny_dsv41
+    d = tempfile.mkdtemp(prefix="bigmoe-tiny-")
+    atexit.register(shutil.rmtree, d, ignore_errors=True)
+    return tiny_dsv41.make(d, vocab_size=4096)
+
+
 def fake_llm(monkeypatch, *, chunk=64, batch=4, spec=0, policy="fcfs", **cfg):
     """vLLM's LLM (in-process EngineCore) with BoxScheduler + BoxWorker over a FakeEngine, configured as serve.py
     configures the real servers (budget: one chunk beside every decode and its drafts)."""
     pytest.importorskip("vllm")
-    model = os.environ.get("BIGMOE_TEST_MODEL_DIR")
-    if not model or not Path(model, "config.json").is_file():
-        pytest.skip("BIGMOE_TEST_MODEL_DIR (a DeepSeek-V4.1 checkpoint directory) not set")
+    model = os.environ.get("BIGMOE_TEST_MODEL_DIR") or tiny_model_dir()
     monkeypatch.setenv("BIGMOE_VLLM_ENGINE", "fake")
     monkeypatch.setenv("BIGMOE_FAKE_ENGINE", json.dumps(dict(cfg, chunk=chunk, spec=bool(spec), max_batch=batch)))
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
@@ -517,6 +529,29 @@ def test_admission_waits_for_pages(monkeypatch):
                                                      list(range(500, 508))]
     assert all(len(st) == 1 for st in eng.trace()) and eng.stats["no_pages"] > 0
     assert dict(state.CORRECTIONS) == {}
+
+
+def test_a_reservation_does_not_block_the_queue(monkeypatch):
+    """B reserves its pages while C's prefill takes the step's budget, so B is not admitted; then A, ahead of B in the
+    queue, needs more pages than B leaves. Nothing runs: B's pages must go back, or both wait forever."""
+    from vllm import SamplingParams
+    llm, eng, state = fake_llm(monkeypatch, chunk=64, batch=2, answer=4, page=16, pages=40, policy="priority")
+    add = lambda rid, a, b, prio: llm.llm_engine.add_request(rid, {"prompt_token_ids": list(range(a, b))},
+                                                             SamplingParams(temperature=0, max_tokens=4), priority=prio)
+    done = {}
+
+    def step(n):
+        for _ in range(n):
+            for o in llm.llm_engine.step():
+                if o.finished:
+                    done[o.request_id.split("-")[0]] = list(o.outputs[0].token_ids)
+    add("c", 10, 300, 0)
+    add("b", 400, 500, 0)
+    step(2)
+    assert sum(r["active"] for r in eng.reqs.values()) == 2 and not done       # b holds pages without running
+    add("a", 100, 660, -1)
+    step(60)
+    assert done == {"c": [300, 301, 302, 303], "a": [660, 661, 662, 663], "b": [500, 501, 502, 503]}
 
 
 def test_prefix_hits_are_vllms_cached_tokens(monkeypatch):
