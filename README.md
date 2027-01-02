@@ -15,6 +15,17 @@ server and scheduler (OpenAI and Anthropic APIs, tool calling, reasoning, struct
 [exllamav3](https://github.com/turboderp-org/exllamav3) 1.6.6 runs the forwards. How it works:
 [docs/architecture.md](docs/architecture.md).
 
+## About this fork
+
+A fork of [casper-hansen/Big-MoE-Small-Box](https://github.com/casper-hansen/Big-MoE-Small-Box) (Apache-2.0). Changes:
+
+- DeepSeek's mode `nvme` runs on CPUs without AVX-512: the CPU lane decodes K 2 and K 2.5 experts with AVX2 or AVX-VNNI.
+- On Intel hybrid CPUs the CPU lane uses the P-cores and the E-cores serve NVMe reads.
+- DeepSeek's RAM expert tier shrinks with `--memory-gb`.
+
+The AVX2 kernels are checked bit for bit against a scalar reference, but not yet measured end to end with the model. The
+results below are upstream's, on a CPU with AVX-512.
+
 ## Quick start
 
 ```sh

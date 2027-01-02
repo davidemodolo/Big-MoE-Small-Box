@@ -35,6 +35,9 @@ MODES = ("nvme", "nvme-exact")
 SPECULATION = ("dspark", "none")
 KV_BYTES_PER_TOKEN = 3209   # FP16 K/V plus the DSpark drafter's, per token of a cached page
 PLANNER_COST = "0.17,0.023,0.36,0.145,0.42,0.12,0.40,0.25,1.36,0.75"   # ms per expert, see Pol in nv2_host.cpp
+# the AVX2 / AVX-VNNI trellis kernel takes longer per expert (the fifth value; tests/native/cpu_lane.cpp, 5 P-cores of an i5-12600K)
+PLANNER_COST_AVX2 = "0.17,0.023,0.36,0.145,0.54,0.12,0.40,0.25,1.36,0.75"
+VBMI_FLAGS = {"avx512f", "avx512bw", "avx512vl", "avx512vbmi", "avx512_vnni"}
 MAX_BATCH_SIZE = 4
 RC_INTERVAL = 256     # mode nvme: tokens between recurrent checkpoints while decoding (exllamav3's own: 2048)
 DSPARK_CONF = 0.5     # a DSpark draft is cut where the drafter's confidence falls below this
@@ -92,7 +95,7 @@ class DSV41Options:
 class DSV41(ModelBackend):
     name = "dsv41"
     description = ("DeepSeek-V4.1-Flash (763B MoE incl. 203 GB Engram tables), EXL3 2.25 bpw, on one 24 GB GPU: experts in "
-                   "VRAM cache + pinned RAM tier + NVMe store, AVX-512 CPU lane")
+                   "VRAM cache + pinned RAM tier + NVMe store, AVX2 / AVX-512 CPU lane")
     repos = (REPO,)
     aliases = {"deepseek-v4.1-flash": (REPO, DEFAULT_VARIANT), "dsv41": (REPO, DEFAULT_VARIANT)}
     Options = DSV41Options
@@ -230,8 +233,8 @@ class DSV41(ModelBackend):
         others = system.gpu_compute_apps()
         if others:
             warnings.append(f"other GPU compute processes are running (the VRAM expert cache will be smaller): {others}")
-        if box.options.mode == "nvme" and not {"avx512f", "avx512bw", "avx512vl", "avx512vbmi", "avx512_vnni"} <= system.cpu_flags():
-            raise BoxError("the dsv41 CPU lane needs AVX-512 VBMI + VNNI (Zen 4, Ice Lake or later): use mode='nvme-exact'")
+        if box.options.mode == "nvme" and not {"avx2", "fma", "f16c"} <= system.cpu_flags():
+            raise BoxError("this CPU lacks AVX2 / FMA / F16C for the CPU lane: use mode='nvme-exact'")
         if box.memory_gb < 15:
             raise BoxError(f"memory_gb={box.memory_gb} < 15")
         if box.context % 256:
@@ -245,7 +248,8 @@ class DSV41(ModelBackend):
         # staged prefill holds a whole layer (384 experts) per staging buffer, in up to 11 GB of VRAM lent by the
         # expert cache; 3 GB of VRAM stay with torch
         env = {"BIGMOE_ENGINE_PREFIX": "DSV41_", "DSV41_NV_STORE": str(store.bin), "DSV41_NV_CPU": "1" if nvme else "0",
-               "DSV41_NV_POL": PLANNER_COST, "DSV41_EC_RESERVE_GB": "3.0", "DSV41_EC_STAGE_SLOTS": "384",
+               "DSV41_NV_POL": PLANNER_COST if VBMI_FLAGS <= system.cpu_flags() else PLANNER_COST_AVX2,
+               "DSV41_EC_RESERVE_GB": "3.0", "DSV41_EC_STAGE_SLOTS": "384",
                "DSV41_EC_STAGE_MIN": "512", "DSV41_EC_ELASTIC_GB": "11", "DSV41_MAX_RQ_TOKENS": "4096",
                "DSV41_EC_WARM": str(DATA / "stats_dec.json"), "TRITON_CACHE_DIR": str(box.home.triton),
                "PYTHONUNBUFFERED": "1"}
@@ -262,7 +266,8 @@ class DSV41(ModelBackend):
             env[spec.env_var] = str(box.runtime.kernel_dirs([spec], box.arch)[spec.name])
         if float(o.frontend_extra_ram_gb) > 0:
             # a tier sized from the cgroup's free memory at start varies by several GiB between identical starts
-            env["DSV41_NV_RAM_GB"] = "46.0" if nvme else "47.5"
+            # 46.0 / 47.5 GiB at the default cap of 56; a lower memory_gb shrinks the tier with it
+            env["DSV41_NV_RAM_GB"] = f"{max(4.0, min(56.0, box.memory_gb) - (10.0 if nvme else 8.5)):.1f}"
         elif not system.systemd_scope_available():
             env["DSV41_NV_RAM_GB"] = f"{max(4.0, box.memory_gb - 12.5):.1f}"
         env.update(multimodal_env(box, self.name))

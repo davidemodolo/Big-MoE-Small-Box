@@ -23,6 +23,7 @@ class FakeRuntime:
 def spec_for(tmp_path, monkeypatch, mode, flags=frozenset({"avx2", "fma", "f16c"}), **kw):
     monkeypatch.setattr(system, "systemd_scope_available", lambda: True)
     monkeypatch.setattr(system, "cpu_flags", lambda: set(flags))
+    monkeypatch.setattr(system, "meminfo", lambda: {"MemTotal": 60.9, "MemAvailable": 50.0})
     box = AutoBox("glm-5.3-flash", home=tmp_path, mode=mode,
                   cpus={"main": "0", "controller": 6, "lane": "1-5", "readers": "7-11"}, **kw)
     box.__dict__["runtime"] = FakeRuntime()

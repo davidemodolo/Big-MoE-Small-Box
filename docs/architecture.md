@@ -42,8 +42,8 @@ read then copy or zero-copy; CPU lane) by a cost model, starts the reads and rep
 exllamav3's kernel on the GPU picks, and adds the CPU lane's partial sum. The next layer's picks are guessed with its
 router on the current input and prefetched.
 
-The CPU lane computes RAM-resident and freshly read experts on the host (EXL3 trellis decode with AVX-512 VBMI, or
-AVX2 for GLM's 3-bit experts; int16 dot products), which takes PCIe and NVMe load off the GPU. That is mode `nvme`. Its
+The CPU lane computes RAM-resident and freshly read experts on the host (EXL3 trellis decode with AVX-512 VBMI or
+AVX2; int16 dot products), which takes PCIe and NVMe load off the GPU. That is mode `nvme`. Its
 results differ from the GPU's in the last bits, so it is near-exact; mode `nvme-exact` keeps every pick on the GPU.
 `x16_layers` makes the CPU lane bit-exact in the leading layers ([x16.md](x16.md)).
 

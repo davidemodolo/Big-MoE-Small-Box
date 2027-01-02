@@ -1,5 +1,5 @@
 // CPU-lane forward (the default kernel, NV_CPU_KERN=1): EXL3 mul1 trellis experts computed in place in their RAM slot
-// (native layout, ft_core.h codebook); AVX2 decodes K 3, AVX-512 VBMI decodes K 2, 2.5 and 3.
+// (native layout, ft_core.h codebook), K 2, 2.5 and 3, with AVX2 / AVX-VNNI or AVX-512 VBMI.
 //
 // Differences from ft_core.h's moe_forward:
 //  1. one pool.run per layer call: a dataflow unit queue (prep -> gate/up -> act -> down -> out) with per-job
@@ -118,9 +118,46 @@ inline void init_vbmi()
               && __builtin_cpu_supports("avx512vbmi") && __builtin_cpu_supports("avx512vnni") && !(e && atoi(e) == 0);
 }
 
+// AVX2 decode of the formats below K 3 (CPUs without AVX-512 VBMI). The 32 weights of a C step span at most 12 + 2 ring
+// bytes, which lie in ONE 16-byte window of whole 32-bit words: one load per C step, then per group a pshufb that puts the
+// 3 ring bytes holding each 16-bit state big-endian into the top of a 32-bit lane. Even groups are shifted right into the
+// low halves, odd groups left into the high halves, as in pair_sums. The shifts depend only on the group's parity.
+alignas(32) inline uint8_t A2_CTRL[TF_N][32][32];    // per format, per group: pshufb control over its C step's window
+alignas(32) inline int32_t A2_SHR[TF_N][8], A2_SHL[TF_N][8];
+constexpr int A2_LO[TF_N][8] = { { -4, 4, 12, 20, 28, 36, 44, 48 }, { -4, 8, 16, 28, 36, 48, 56, 64 }, {} };   // window start; -4: last word + first 12 bytes
+inline bool avxvnni_ok = false;              // the CPU has AVX-VNNI (256-bit vpdpwssd), unless NV_CPU_AVXVNNI=0
+inline void init_avx2_formats()
+{
+    for (int f = 0; f < TF_K3; ++f)
+        for (int g = 0; g < 32; ++g)
+            for (int j = 0; j < 8; ++j)
+            {
+                const int bit = tf_s(f, 8 * g + j) - 16;             // ring bit of the state's window
+                const int q = bit >= 0 ? bit / 8 : -((-bit + 7) / 8), r = bit - 8 * q, lo = A2_LO[f][g / 4], tb = TF_TB[f];
+                int32_t& sh = g & 1 ? A2_SHL[f][j] : A2_SHR[f][j];
+                const int want = g & 1 ? r : 16 - r;
+                bool ok = g < 2 || sh == want;
+                sh = want;
+                uint8_t* c = A2_CTRL[f][g] + (j < 4 ? 0 : 16) + (j % 4) * 4;
+                c[0] = 0x80;
+                for (int b = 0; b < 3; ++b)
+                {
+                    const int m = mem_of_stream_tb(q + b, tb);
+                    const int at = lo >= 0 ? m - lo : m >= tb - 4 ? m - (tb - 4) : m + 4;
+                    const bool in = at >= 0 && at < 16;
+                    ok = ok && (in || (b == 2 && r == 0));           // a byte-aligned state has no third byte
+                    c[3 - b] = in ? uint8_t(at) : 0x80;
+                }
+                if (!ok) { fprintf(stderr, "n135 avx2 table error f=%d g=%d j=%d\n", f, g, j); exit(1); }
+            }
+    const char* e = penv("NV_CPU_AVXVNNI");
+    avxvnni_ok = __builtin_cpu_supports("avxvnni") && !(e && atoi(e) == 0);
+}
+
 inline void init_p16()
 {
     init_vbmi();
+    init_avx2_formats();
     for (int j = 0; j < 8; ++j) SHL[j] = (3 + 3 * j) % 8;
     for (int pass = 0; pass < 2; ++pass)
     for (int g = 0; g < 32; ++g)
@@ -332,6 +369,96 @@ N135_VBMI_TARGET void rect_rows_vbmi(const uint8_t* base, size_t row_stride, int
     }
 }
 
+// AVX2 rows of a KIND 3 rect for the formats below K 3: the integer sums per lane, the flush every 8 rows and its order are
+// those of the VBMI loop, so the results are bit-identical to it. At one token per expert the 8 accumulators of a tile
+// stay in registers over a scale block (8 rows); the next block is prefetched into L2 alongside.
+template <int F, int C>
+__attribute__((always_inline)) inline __m256i a2_window(const uint8_t* tile)
+{
+    constexpr int lo = A2_LO[F][C];
+    if constexpr (lo < 0)
+        return _mm256_broadcastsi128_si256(_mm_alignr_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(tile)),
+                                                           _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile + TF_TB[F] - 16)), 12));
+    else
+    {
+        static_assert(lo + 16 <= TF_TB[F]);                          // never past the tile
+        return _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(tile + lo)));
+    }
+}
+template <int F>
+__attribute__((always_inline)) inline __m256i a2_pair_sums(__m256i win, int g0, const KP& K)
+{
+    const __m256i a = _mm256_srlv_epi32(_mm256_shuffle_epi8(win, _mm256_load_si256(reinterpret_cast<const __m256i*>(A2_CTRL[F][g0]))), K.shr);
+    const __m256i b = _mm256_sllv_epi32(_mm256_shuffle_epi8(win, _mm256_load_si256(reinterpret_cast<const __m256i*>(A2_CTRL[F][g0 + 1]))), K.shl);
+    const __m256i st = _mm256_blend_epi16(a, b, 0xAA);
+    const __m256i lo = _mm256_mullo_epi16(st, K.c1);
+    const __m256i hi = _mm256_add_epi16(_mm256_mulhi_epu16(st, K.c1), _mm256_mullo_epi16(st, K.c2));
+    return _mm256_add_epi16(_mm256_maddubs_epi16(lo, K.one8), _mm256_maddubs_epi16(hi, K.one8));
+}
+#define N135_A2_ROWS(NAME, TARGET, DOT)                                                                                  \
+template <int M, int F, int C = 0>                                                                                       \
+TARGET __attribute__((always_inline)) inline void NAME##_tile(const uint8_t* tile, const int16_t* const* X, __m256i* a, const KP& K) \
+{                                                                                                                        \
+    if constexpr (C < 8)                                                                                                 \
+    {                                                                                                                    \
+        const __m256i win = a2_window<F, C>(tile);                                                                       \
+        const __m256i s0 = a2_pair_sums<F>(win, 4 * C, K), s1 = a2_pair_sums<F>(win, 4 * C + 2, K);                      \
+        _Pragma("GCC unroll 8")                                                                                          \
+        for (int i = 0; i < M; ++i)                                                                                      \
+        {                                                                                                                \
+            __m256i v = a[C * M + i];                                                                                    \
+            v = DOT(v, s0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(X[i])));                                  \
+            a[C * M + i] = DOT(v, s1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(X[i] + 16)));                  \
+        }                                                                                                                \
+        NAME##_tile<M, F, C + 1>(tile, X, a, K);                                                                         \
+    }                                                                                                                    \
+}                                                                                                                        \
+template <int M, int F>                                                                                                  \
+TARGET void NAME(const uint8_t* base, size_t row_stride, int r0, int R, int C, int kt, const void* const* xin,           \
+                 const float* const* qs, float* accf)                                                                    \
+{                                                                                                                        \
+    constexpr int tb = TF_TB[F];                                                                                         \
+    KP K = kp();                                                                                                         \
+    K.shr = _mm256_load_si256(reinterpret_cast<const __m256i*>(A2_SHR[F]));                                              \
+    K.shl = _mm256_load_si256(reinterpret_cast<const __m256i*>(A2_SHL[F]));                                              \
+    if (K_.pfpro)                                                                                                        \
+        for (int r = r0; r < std::min(r0 + 8, r0 + R); ++r)                                                              \
+            for (int l = 0; l < C * tb; l += 64) _mm_prefetch(reinterpret_cast<const char*>(base + size_t(r) * row_stride) + l, _MM_HINT_T0); \
+    for (int g8 = r0; g8 < r0 + R; g8 += 8)                                                                              \
+    {                                                                                                                    \
+        const bool pfn = K_.pfr > 0 && g8 + 8 < kt;                                                                      \
+        for (int t = 0; t < C; ++t)                                                                                      \
+        {                                                                                                                \
+            __m256i a[8 * M];                                                                                            \
+            _Pragma("GCC unroll 64")                                                                                     \
+            for (int k = 0; k < 8 * M; ++k) a[k] = _mm256_setzero_si256();                                               \
+            const uint8_t* p = base + size_t(g8) * row_stride + size_t(t) * tb;                                          \
+            for (int rr = 0; rr < 8; ++rr)                                                                               \
+            {                                                                                                            \
+                const int16_t* X[M];                                                                                     \
+                for (int i = 0; i < M; ++i) X[i] = static_cast<const int16_t*>(xin[i]) + size_t(g8 + rr) * 32;           \
+                NAME##_tile<M, F>(p + size_t(rr) * row_stride, X, a, K);                                                 \
+                if (pfn) _mm_prefetch(reinterpret_cast<const char*>(p + size_t(8 + rr) * row_stride), _MM_HINT_T1);      \
+            }                                                                                                            \
+            float* af = accf + size_t(t) * 64 * M;                                                                       \
+            for (int i = 0; i < M; ++i)                                                                                  \
+            {                                                                                                            \
+                const __m256 sc = _mm256_set1_ps(qs[i][g8 >> 3]);                                                        \
+                for (int c = 0; c < 8; ++c)                                                                              \
+                {                                                                                                        \
+                    float* q = af + (c * M + i) * 8;                                                                     \
+                    _mm256_store_ps(q, _mm256_fmadd_ps(_mm256_cvtepi32_ps(a[c * M + i]), sc, _mm256_load_ps(q)));        \
+                }                                                                                                        \
+            }                                                                                                            \
+        }                                                                                                                \
+    }                                                                                                                    \
+}
+#define N135_DOT_AVX2(v, s, x) _mm256_add_epi32(v, _mm256_madd_epi16(s, x))
+N135_A2_ROWS(rect_rows_avx2, , N135_DOT_AVX2)
+N135_A2_ROWS(rect_rows_avxvnni, __attribute__((target("avx2,fma,f16c,avxvnni"))), _mm256_dpwssd_avx_epi32)
+#undef N135_DOT_AVX2
+#undef N135_A2_ROWS
+
 // ------------------------------------------------------------------------------------------
 // rectangle unit: tile rows [r0, r0 + R) x tiles [t0, t0 + C) of `mat` (native layout, or swizzled with C = 8 at
 // t0 % 8 == 0), M tokens. Writes the lane-reduced raw dot products y[i * ldy + (t * 16 + c)], c in 0..15.
@@ -362,11 +489,21 @@ void rect(const Mat& mat, int r0, int R, int t0, int C, const void* const* xin, 
     const uint8_t* base = mat.swz ? mat.tr + size_t(t0 / 8) * (mat.k / 16) * 8 * TBm : mat.tr + size_t(t0) * TBm;
     const int lines = (C * TBm + 63) / 64;
     const int pfr = K_.pfr;
-    if (mat.tf != TF_K3 && !(KIND == 3 && vbmi_ok))
+    if (mat.tf != TF_K3 && KIND != 3)
     {
-        fprintf(stderr, "n135: trellis format %d needs the p16 VBMI kernel (kind %d, vbmi %d)\n", mat.tf, KIND, int(vbmi_ok));
+        fprintf(stderr, "n135: trellis format %d needs the p16 kernel (kind %d)\n", mat.tf, KIND);
         std::abort();
     }
+    auto reduce = [&] {
+        for (int i = 0; i < M; ++i)
+            for (int t = 0; t < C; ++t)
+                for (int c = 0; c < 8; ++c)
+                {
+                    const float* v = accf + size_t(t) * 64 * M + (c * M + i) * 8;
+                    y[i * ldy + t * 16 + c] = (v[0] + v[1]) + (v[2] + v[3]);
+                    y[i * ldy + t * 16 + c + 8] = (v[4] + v[5]) + (v[6] + v[7]);
+                }
+    };
     if constexpr (KIND == 3)
     {
         if (vbmi_ok)
@@ -380,14 +517,15 @@ void rect(const Mat& mat, int r0, int R, int t0, int C, const void* const* xin, 
             case TF_K25: rect_rows_vbmi<M, TF_K25>(base, row_stride, r0, R, C, mat.k / 16, xin, qs, accf, acc16, lines, pfr); break;
             default: rect_rows_vbmi<M, TF_K3>(base, row_stride, r0, R, C, mat.k / 16, xin, qs, accf, acc16, lines, pfr); break;
             }
-            for (int i = 0; i < M; ++i)
-                for (int t = 0; t < C; ++t)
-                    for (int c = 0; c < 8; ++c)
-                    {
-                        const float* v = accf + size_t(t) * 64 * M + (c * M + i) * 8;
-                        y[i * ldy + t * 16 + c] = (v[0] + v[1]) + (v[2] + v[3]);
-                        y[i * ldy + t * 16 + c + 8] = (v[4] + v[5]) + (v[6] + v[7]);
-                    }
+            reduce();
+            return;
+        }
+        if (mat.tf != TF_K3)
+        {
+            const int kt = mat.k / 16;
+            if (mat.tf == TF_K2) (avxvnni_ok ? rect_rows_avxvnni<M, TF_K2> : rect_rows_avx2<M, TF_K2>)(base, row_stride, r0, R, C, kt, xin, qs, accf);
+            else (avxvnni_ok ? rect_rows_avxvnni<M, TF_K25> : rect_rows_avx2<M, TF_K25>)(base, row_stride, r0, R, C, kt, xin, qs, accf);
+            reduce();
             return;
         }
     }
@@ -441,14 +579,7 @@ void rect(const Mat& mat, int r0, int R, int t0, int C, const void* const* xin, 
             }
         }
     }
-    for (int i = 0; i < M; ++i)
-        for (int t = 0; t < C; ++t)
-            for (int c = 0; c < 8; ++c)
-            {
-                const float* v = accf + size_t(t) * 64 * M + (c * M + i) * 8;
-                y[i * ldy + t * 16 + c] = (v[0] + v[1]) + (v[2] + v[3]);
-                y[i * ldy + t * 16 + c + 8] = (v[4] + v[5]) + (v[6] + v[7]);
-            }
+    reduce();
 }
 
 template <int gw>
@@ -667,7 +798,7 @@ void rect_rt1(const Mat& mat, int r0, int R, int t0, int C, const void* const* x
 inline void rect_m(int kind, int m, const Mat& mat, int r0, int R, int t0, int C, const void* const* x, const float* const* qs, float* y, size_t ldy)
 {
 #define N135_CASE(MM) case MM: \
-    if (kind == 3 && MM == 1 && K_.rt && !mat.swz && !vbmi_ok) rect_rt1<3>(mat, r0, R, t0, C, x, qs, y, ldy); \
+    if (kind == 3 && MM == 1 && K_.rt && !mat.swz && !vbmi_ok && mat.tf == TF_K3) rect_rt1<3>(mat, r0, R, t0, C, x, qs, y, ldy); \
     else if (kind == 2 && K_.rt && !mat.swz) rect_rt2<MM>(mat, r0, R, t0, C, x, qs, y, ldy); \
     else if (kind == 3) rect<MM, 3>(mat, r0, R, t0, C, x, qs, y, ldy); \
     else if (kind == 2) rect<MM, 2>(mat, r0, R, t0, C, x, qs, y, ldy); \
@@ -930,7 +1061,7 @@ void moe_forward4(PoolT& pool, const Layer& L, const float* x, int ntok, const s
     F.ns = ns;
     F.mode = mode >= 0 ? mode : (maxm <= K_.i16max ? 2 : 0);
     F.kind = F.mode == 2 ? (K_.kern ? 3 : 2) : F.mode;
-    {   // store v2: formats other than K 3 decode in the p16 VBMI kernel only (I16 activations, any tokens per expert)
+    {   // store v2: formats other than K 3 decode in the p16 kernels only (I16 activations, any tokens per expert)
         const Expert& E0 = L.ex[F.jobs[0].e];
         if (E0.g.tf != TF_K3 || E0.u.tf != TF_K3 || E0.d.tf != TF_K3) { F.mode = 2; F.kind = 3; }
     }

@@ -18,6 +18,13 @@ def test_exact_mode_has_no_cpu_lane():
     assert lay.lane == () and lay.main == (0,) and lay.controller == 6 and format_cpus(lay.readers) == "7-11"
 
 
+def test_hybrid_p_and_e_cores():   # i5-12600K
+    cores = [Core((2 * i, 2 * i + 1)) for i in range(6)] + [Core((i,)) for i in range(12, 16)]
+    lay = plan_layout(cores, cpu_lane=True)
+    assert lay.main == (0,) and lay.controller == 1 and lay.lane == (2, 4, 6, 8, 10)
+    assert lay.readers == (3, 5, 7, 9, 11, 12, 13, 14, 15)
+
+
 def test_no_smt():
     lay = plan_layout([Core((i,)) for i in range(8)], cpu_lane=True)
     assert lay.main == (0,) and lay.controller == 1
