@@ -11,7 +11,7 @@ argmax, up to rounding, of a forward over the whole sequence without any cache (
 weights bring near ties in the top-k selections (experts, pool positions), where rounding moves one token's logits by up
 to ~0.25: single tokens may miss the tolerance, a wrong cache or state shows in most tokens of an answer.
 
-STRESS_FUZZ=seconds runs random conversations instead of the sections.
+STRESS_FUZZ=seconds runs random conversations instead of the sections; STRESS_DRAFT_WINDOW=auto: draft_window.py on.
 """
 import base64
 import http.client
@@ -128,6 +128,7 @@ def start(d: Path, mode: str, batch: int):
                DSV41_NV_CPU_CPUS=format_cpus(lay.lane), DSV41_NV_READER_CPUS=format_cpus(lay.readers),
                DSV41_NV_SLRU="80", DSV41_RC_INTERVAL="256", DSV41_EC_WARM=str(d / "warm.json"), DSV41_MAX_RQ_TOKENS="4096",
                EXL3_DSPARK_CONF="0.0", DSV41_NV_STORE=str(d / "experts.bin"), STRESS_SERVER=str(slot),
+               DSV41_DRAFT_WINDOW=os.environ.get("STRESS_DRAFT_WINDOW", ""),
                BIGMOE_HOME=str(d / "home"), BIGMOE_MM="1", BIGMOE_MM_DISK_DIR=str(d / "home/mm"), BIGMOE_MM_DISK_MB="64",
                PATH=f"{Path(sys.executable).parent}:{os.environ['PATH']}", PYTHONUNBUFFERED="1", HF_HUB_OFFLINE="1")
     for n in ("ec", "nv2", "x16"):
@@ -424,6 +425,9 @@ def stress():
         h = st["tiers"][0]["nv2"]["host"]
         assert not h["read_err"], h
         sch = st["scheduler"]
+        if os.environ.get("STRESS_DRAFT_WINDOW"):
+            assert st["draft_window"]["steps"] > 100, st["draft_window"]
+            print("draft window", st["draft_window"], flush=True)
         return (f"CPU experts {h.get('cpu_experts')}, skip {st['tiers'][0]['vram']['prefill_skip']}, scheduler "
                 f"{ {k: sch.get(k) for k in ('steps', 'no_pages', 'requeue_waits', 'verify_steps', 'corrections')} }")
 

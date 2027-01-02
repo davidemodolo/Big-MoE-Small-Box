@@ -29,6 +29,8 @@ def variants(cores, cpu_flags) -> dict:
     out = {"base": {},
            "prefill-skip-off": {"env": {"DSV41_EC_PREFILL_SKIP": "0"}},
            "index-select-off": {"env": {"DSV41_EC_INDEX_SELECT": "0"}},
+           "draft-auto": {"env": {"DSV41_DRAFT_WINDOW": "auto"}},          # engine/draft_window.py
+           "draft-0.7": {"env": {"EXL3_DSPARK_CONF": "0.7"}},
            "draft-off": {"speculation": "none"}}
     smt = [c for c in cores if len(c.threads) > 1]
     if smt and len(smt) < len(cores):
